@@ -3,6 +3,7 @@ mod cli;
 mod locate;
 mod parse;
 mod render;
+mod window;
 
 use std::io::IsTerminal;
 use std::time::SystemTime;
@@ -43,12 +44,13 @@ fn main() -> Result<()> {
 
     let report = analyze::load_session(&sessions[index])?;
     let width = terminal_width();
+    let evidence = report.window_evidence();
     println!("{}\n", render::session_header(&report));
-    println!("{}", render::summary_table(&report, args.context_window, width));
+    println!("{}", render::summary_table(&report, &evidence, args.context_window, width));
     if args.turns {
         for agent in report.agents() {
             println!("\n[{}]", render::agent_label(agent));
-            println!("{}", render::turns_table(agent, width));
+            println!("{}", render::turns_table(agent, &evidence, args.context_window, width));
         }
     }
     Ok(())
