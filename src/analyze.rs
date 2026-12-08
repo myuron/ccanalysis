@@ -7,16 +7,7 @@ use serde_json::Value;
 
 use crate::locate::SessionFile;
 use crate::parse::{Transcript, parse_transcript};
-
-/// Window for models not known to have a 1M window.
-pub const DEFAULT_CONTEXT_WINDOW: u64 = 200_000;
-pub const EXTENDED_CONTEXT_WINDOW: u64 = 1_000_000;
-
-/// Model families (after the `claude-` prefix) whose standard window is 1M.
-const ONE_MILLION_FAMILIES: &[&str] = &[
-    "fable", "mythos", "opus-5", "sonnet-5", "haiku-5", "opus-4-8", "opus-4-7", "opus-4-6",
-    "sonnet-4-6",
-];
+use crate::window::{Window, WindowEvidence};
 
 /// Fields from a subagent's `agent-<id>.meta.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -44,6 +35,21 @@ impl SessionReport {
     pub fn agents(&self) -> impl Iterator<Item = &AgentReport> {
         std::iter::once(&self.main).chain(&self.subagents)
     }
+
+    /// Window evidence gathered from every agent of the session.
+    pub fn window_evidence(&self) -> WindowEvidence {
+        WindowEvidence::from_transcripts(self.agents().map(|a| &a.transcript))
+    }
+}
+
+/// One call's context usage against its own model's window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CallUsage {
+    /// Index into the agent's turns.
+    pub turn: usize,
+    pub context: u64,
+    pub window: Window,
+    pub percent: f64,
 }
 
 impl AgentReport {
@@ -59,40 +65,44 @@ impl AgentReport {
         self.transcript.turns.iter().map(|t| t.output).sum()
     }
 
-    /// Model of the most recent call.
-    pub fn model(&self) -> Option<&str> {
-        self.transcript.turns.iter().rev().find_map(|t| t.model.as_deref())
-    }
-
-    /// Context window of this agent's model, unless `override_window` is given.
-    pub fn context_window(&self, override_window: Option<u64>) -> u64 {
-        context_window_for(self.model(), override_window)
-    }
-
-    /// Peak context as a percentage of the context window.
-    pub fn peak_percent(&self, override_window: Option<u64>) -> f64 {
-        let window = self.context_window(override_window);
-        if window == 0 {
-            return 0.0;
+    /// Distinct models in order of first use.
+    pub fn models(&self) -> Vec<&str> {
+        let mut models: Vec<&str> = Vec::new();
+        for m in self.transcript.turns.iter().filter_map(|t| t.model.as_deref()) {
+            if !models.contains(&m) {
+                models.push(m);
+            }
         }
-        self.peak_context() as f64 * 100.0 / window as f64
+        models
     }
-}
 
-/// Context window size for a model id: `override_window` if given, 1M for ids
-/// tagged `[1m]` or in a 1M family, otherwise [`DEFAULT_CONTEXT_WINDOW`].
-pub fn context_window_for(model: Option<&str>, override_window: Option<u64>) -> u64 {
-    if let Some(w) = override_window {
-        return w;
+    /// Context usage of each call against that call's own model's window.
+    pub fn usages(&self, evidence: &WindowEvidence, override_window: Option<u64>) -> Vec<CallUsage> {
+        self.transcript
+            .turns
+            .iter()
+            .enumerate()
+            .map(|(turn, t)| {
+                let window = evidence.for_turn(t, override_window);
+                let percent = if window.size == 0 {
+                    0.0
+                } else {
+                    t.context() as f64 * 100.0 / window.size as f64
+                };
+                CallUsage { turn, context: t.context(), window, percent }
+            })
+            .collect()
     }
-    let Some(model) = model.map(str::to_ascii_lowercase) else {
-        return DEFAULT_CONTEXT_WINDOW;
-    };
-    let family = model.strip_prefix("claude-").unwrap_or(&model);
-    if model.contains("[1m]") || ONE_MILLION_FAMILIES.iter().any(|f| family.starts_with(f)) {
-        EXTENDED_CONTEXT_WINDOW
-    } else {
-        DEFAULT_CONTEXT_WINDOW
+
+    /// The call with the highest window usage; `None` for an agent without calls.
+    pub fn peak_usage(
+        &self,
+        evidence: &WindowEvidence,
+        override_window: Option<u64>,
+    ) -> Option<CallUsage> {
+        self.usages(evidence, override_window)
+            .into_iter()
+            .reduce(|best, u| if u.percent > best.percent { u } else { best })
     }
 }
 
@@ -166,43 +176,64 @@ mod tests {
         assert_eq!(r.last_context(), 3000);
         assert_eq!(r.peak_context(), 50_000);
         assert_eq!(r.total_output(), 35);
-        assert_eq!(r.model(), Some("b"));
-        assert!((r.peak_percent(Some(200_000)) - 25.0).abs() < 1e-9);
-        assert_eq!(r.context_window(None), DEFAULT_CONTEXT_WINDOW, "unknown model");
     }
 
     #[test]
-    fn empty_agent_reports_zero() {
+    fn lists_distinct_models_in_order() {
+        let r = report(vec![
+            turn(1, 0, "claude-opus-5-5"),
+            turn(2, 0, "claude-sonnet-4-6"),
+            turn(3, 0, "claude-opus-5-5"),
+        ]);
+        assert_eq!(r.models(), ["claude-opus-5-5", "claude-sonnet-4-6"]);
+    }
+
+    #[test]
+    fn empty_agent_has_no_peak() {
         let r = report(vec![]);
         assert_eq!(r.last_context(), 0);
         assert_eq!(r.peak_context(), 0);
-        assert_eq!(r.model(), None);
-        assert_eq!(r.peak_percent(None), 0.0);
+        assert!(r.models().is_empty());
+        assert_eq!(r.peak_usage(&WindowEvidence::default(), None), None);
     }
 
     #[test]
-    fn picks_context_window_from_model_id() {
-        for m in [
-            "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7",
-            "claude-opus-4-6", "claude-sonnet-5-5", "claude-sonnet-5", "claude-sonnet-4-6",
-            "claude-haiku-5-5", "claude-fable-5-2", "claude-mythos-5-1",
-            "claude-sonnet-4-5[1m]", "claude-opus-5-5-fast",
-        ] {
-            assert_eq!(context_window_for(Some(m), None), 1_000_000, "{m}");
-        }
-        for m in [
-            "claude-haiku-4-5", "claude-sonnet-4-5", "claude-opus-4-5", "claude-opus-4-1",
-            "claude-3-7-sonnet", "something-else",
-        ] {
-            assert_eq!(context_window_for(Some(m), None), 200_000, "{m}");
-        }
-        assert_eq!(context_window_for(None, None), DEFAULT_CONTEXT_WINDOW);
+    fn peak_usage_uses_each_calls_own_model_window() {
+        // /model switched mid-session: opus-5-5 (1M) at 300k = 30%,
+        // then sonnet-4-6 (200k) at 120k = 60%. Peak % is the sonnet call.
+        let r = report(vec![turn(300_000, 0, "claude-opus-5-5"), turn(120_000, 0, "claude-sonnet-4-6")]);
+        let s = SessionReport { main: r, subagents: vec![] };
+        let ev = s.window_evidence();
+        let peak = s.main.peak_usage(&ev, None).unwrap();
+        assert_eq!(peak.turn, 1);
+        assert_eq!(peak.context, 120_000);
+        assert_eq!(peak.window.size, 200_000);
+        assert!((peak.percent - 60.0).abs() < 1e-9);
+        assert_eq!(s.main.peak_context(), 300_000, "absolute peak is still the opus call");
+
+        let per_call: Vec<f64> = s.main.usages(&ev, None).iter().map(|u| u.percent).collect();
+        assert_eq!(per_call.len(), 2);
+        assert!((per_call[0] - 30.0).abs() < 1e-9);
     }
 
     #[test]
-    fn explicit_window_overrides_model_table() {
-        assert_eq!(context_window_for(Some("claude-opus-5-5"), Some(123)), 123);
-        assert_eq!(context_window_for(None, Some(456)), 456);
+    fn subagent_evidence_applies_to_main_agent() {
+        // A subagent pushed sonnet-5-5 past 200k, proving its 1M window.
+        let main = report(vec![turn(100_000, 0, "claude-sonnet-5-5")]);
+        let mut sub = report(vec![turn(250_000, 0, "claude-sonnet-5-5")]);
+        sub.id = "a1".into();
+        let s = SessionReport { main, subagents: vec![sub] };
+        let peak = s.main.peak_usage(&s.window_evidence(), None).unwrap();
+        assert_eq!(peak.window.size, 1_000_000);
+        assert!((peak.percent - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn override_applies_to_every_call() {
+        let r = report(vec![turn(50_000, 0, "claude-opus-5-5")]);
+        let s = SessionReport { main: r, subagents: vec![] };
+        let peak = s.main.peak_usage(&s.window_evidence(), Some(100_000)).unwrap();
+        assert!((peak.percent - 50.0).abs() < 1e-9);
     }
 
     #[test]

@@ -4,6 +4,7 @@ use chrono::{DateTime, Local, TimeZone};
 use comfy_table::{CellAlignment, ContentArrangement, Table, presets::UTF8_FULL_CONDENSED};
 
 use crate::analyze::{AgentReport, SessionReport};
+use crate::window::WindowEvidence;
 
 /// `1234567` → `"1,234,567"`
 pub fn fmt_tokens(n: u64) -> String {
@@ -78,7 +79,7 @@ pub fn session_header(report: &SessionReport) -> String {
             format_time(t.first_timestamp.as_deref()),
             format_time(t.last_timestamp.as_deref())
         ),
-        format!("Model   : {}", report.main.model().unwrap_or("-")),
+        format!("Model   : {}", models_label(&report.main)),
         format!("Agents  : main + {n} subagent{}", if n == 1 { "" } else { "s" }),
     ]
     .join("\n")
@@ -94,18 +95,20 @@ pub fn summary_table(
         "Agent", "Type", "Description", "Model", "Turns", "Last ctx", "Peak ctx", "Window", "Peak %",
         "Output", "Compactions",
     ]);
+    let evidence = report.window_evidence();
     for agent in report.agents() {
         let dash = || "-".to_string();
+        let peak = agent.peak_usage(&evidence, override_window);
         table.add_row(vec![
             agent_label(agent),
             agent.meta.agent_type.clone().unwrap_or_else(dash),
             agent.meta.description.as_deref().map_or_else(dash, |d| truncate(d, 40)),
-            agent.model().unwrap_or("-").to_string(),
+            models_label(agent),
             agent.transcript.turns.len().to_string(),
             fmt_tokens(agent.last_context()),
             fmt_tokens(agent.peak_context()),
-            fmt_tokens(agent.context_window(override_window)),
-            format!("{:.1}%", agent.peak_percent(override_window)),
+            peak.map_or_else(dash, |p| format!("{} ({})", fmt_tokens(p.window.size), p.window.source)),
+            peak.map_or_else(dash, |p| format!("{:.1}%", p.percent)),
             fmt_tokens(agent.total_output()),
             agent.transcript.compactions.to_string(),
         ]);
@@ -114,27 +117,42 @@ pub fn summary_table(
     table.to_string()
 }
 
-pub fn turns_table(agent: &AgentReport, width: Option<u16>) -> String {
+/// Per-call table; `%` is each call's context against its own model's window.
+pub fn turns_table(
+    agent: &AgentReport,
+    evidence: &WindowEvidence,
+    override_window: Option<u64>,
+    width: Option<u16>,
+) -> String {
     let mut table = new_table(width, &[
-        "#", "Time", "input", "cache_create", "cache_read", "ctx", "Δctx", "output",
+        "#", "Time", "Model", "input", "cache_create", "cache_read", "ctx", "Δctx", "%", "output",
     ]);
     let mut prev = 0i64;
-    for (i, t) in agent.transcript.turns.iter().enumerate() {
+    let usages = agent.usages(evidence, override_window);
+    for ((i, t), u) in agent.transcript.turns.iter().enumerate().zip(&usages) {
         let ctx = t.context() as i64;
         table.add_row(vec![
             (i + 1).to_string(),
             format_time(t.timestamp.as_deref()),
+            t.model.clone().unwrap_or_else(|| "-".into()),
             fmt_tokens(t.input),
             fmt_tokens(t.cache_creation),
             fmt_tokens(t.cache_read),
             fmt_tokens(t.context()),
             fmt_delta(ctx - prev),
+            format!("{:.1}%", u.percent),
             fmt_tokens(t.output),
         ]);
         prev = ctx;
     }
-    right_align(&mut table, 2);
+    right_align(&mut table, 3);
     table.to_string()
+}
+
+/// Models an agent used, in order of first use.
+fn models_label(agent: &AgentReport) -> String {
+    let models = agent.models();
+    if models.is_empty() { "-".into() } else { models.join(", ") }
 }
 
 /// Human-readable name of an agent row.
@@ -288,7 +306,7 @@ mod tests {
         let out = summary_table(&sample(), None, None);
         for needle in [
             "Agent", "Peak ctx", "Window", "main", "code-review (ac1d8ab4)", "general-purpose",
-            "/code-review", "43,502", "31,752", "1,000,000", "4.4%", "3.2%", "350", "217",
+            "/code-review", "43,502", "31,752", "1,000,000 (known)", "4.4%", "3.2%", "350", "217",
         ] {
             assert!(out.contains(needle), "missing {needle} in:\n{out}");
         }
@@ -302,13 +320,13 @@ mod tests {
             out.lines().any(|l| l.contains("main") && l.contains("claude-opus-5-5") && l.contains("4.4%")),
             "{out}"
         );
-        let out = turns_table(&sample().main, None);
+        let out = turns_table(&sample().main, &sample().window_evidence(), None, None);
         assert!(out.lines().any(|l| l.contains("cache_create") && l.contains("output")), "{out}");
     }
 
     #[test]
     fn fits_tables_to_given_width() {
-        for out in [summary_table(&sample(), None, Some(80)), turns_table(&sample().main, Some(50))] {
+        for out in [summary_table(&sample(), None, Some(80)), turns_table(&sample().main, &sample().window_evidence(), None, Some(50))] {
             let widest = out.lines().map(|l| l.chars().count()).max().unwrap();
             let limit = if out.contains("Peak") { 80 } else { 50 };
             assert!(widest <= limit, "{widest} > {limit}:\n{out}");
@@ -317,8 +335,11 @@ mod tests {
 
     #[test]
     fn turns_table_shows_each_call_and_delta() {
-        let out = turns_table(&sample().main, None);
-        for needle in ["cache_read", "43,002", "43,502", "+43,002", "+500", "250"] {
+        let out = turns_table(&sample().main, &sample().window_evidence(), None, None);
+        for needle in [
+            "cache_read", "Model", "claude-opus-5-5", "43,002", "43,502", "+43,002", "+500", "4.3%",
+            "4.4%", "250",
+        ] {
             assert!(out.contains(needle), "missing {needle} in:\n{out}");
         }
     }
@@ -326,16 +347,21 @@ mod tests {
     #[test]
     fn window_override_changes_percentages() {
         let out = summary_table(&sample(), Some(200_000), None);
-        for needle in ["200,000", "21.8%", "15.9%"] {
+        for needle in ["200,000 (override)", "21.8%", "15.9%"] {
             assert!(out.contains(needle), "missing {needle} in:\n{out}");
         }
     }
 
     #[test]
-    fn older_models_use_200k_window() {
+    fn mixed_models_use_each_calls_window() {
+        // Main switched from opus-5-5 (1M) to sonnet-4-6 (200k by default).
         let mut r = sample();
-        r.main.transcript.turns[1].model = Some("claude-haiku-4-5".into());
+        r.main.transcript.turns[1].model = Some("claude-sonnet-4-6".into());
         let out = summary_table(&r, None, None);
-        assert!(out.contains("21.8%"), "{out}");
+        for needle in ["claude-opus-5-5, claude-sonnet-4-6", "200,000 (default)", "21.8%"] {
+            assert!(out.contains(needle), "missing {needle} in:\n{out}");
+        }
+        let h = session_header(&r);
+        assert!(h.contains("claude-opus-5-5, claude-sonnet-4-6"), "{h}");
     }
 }

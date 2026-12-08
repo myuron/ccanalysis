@@ -20,7 +20,7 @@ pub struct Args {
     pub latest: bool,
 
     /// Override the context window used for the percentage
-    /// (default: inferred from each agent's model).
+    /// (default: inferred per call from its model and evidence in the session).
     #[arg(short = 'w', long)]
     pub context_window: Option<u64>,
 
