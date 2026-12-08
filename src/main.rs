@@ -3,6 +3,7 @@ mod cli;
 mod locate;
 mod parse;
 mod render;
+mod window;
 
 use std::io::IsTerminal;
 use std::time::SystemTime;
