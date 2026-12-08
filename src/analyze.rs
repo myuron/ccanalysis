@@ -8,8 +8,15 @@ use serde_json::Value;
 use crate::locate::SessionFile;
 use crate::parse::{Transcript, parse_transcript};
 
+/// Window for models not known to have a 1M window.
 pub const DEFAULT_CONTEXT_WINDOW: u64 = 200_000;
 pub const EXTENDED_CONTEXT_WINDOW: u64 = 1_000_000;
+
+/// Model families (after the `claude-` prefix) whose standard window is 1M.
+const ONE_MILLION_FAMILIES: &[&str] = &[
+    "fable", "mythos", "opus-5", "sonnet-5", "haiku-5", "opus-4-8", "opus-4-7", "opus-4-6",
+    "sonnet-4-6",
+];
 
 /// Fields from a subagent's `agent-<id>.meta.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -57,9 +64,14 @@ impl AgentReport {
         self.transcript.turns.iter().rev().find_map(|t| t.model.as_deref())
     }
 
-    /// Peak context as a percentage of the model's context window.
-    pub fn peak_percent(&self, default_window: u64) -> f64 {
-        let window = context_window_for(self.model(), default_window);
+    /// Context window of this agent's model, unless `override_window` is given.
+    pub fn context_window(&self, override_window: Option<u64>) -> u64 {
+        context_window_for(self.model(), override_window)
+    }
+
+    /// Peak context as a percentage of the context window.
+    pub fn peak_percent(&self, override_window: Option<u64>) -> f64 {
+        let window = self.context_window(override_window);
         if window == 0 {
             return 0.0;
         }
@@ -67,11 +79,20 @@ impl AgentReport {
     }
 }
 
-/// Context window size for a model id. Ids tagged `[1m]` use the 1M window.
-pub fn context_window_for(model: Option<&str>, default_window: u64) -> u64 {
-    match model {
-        Some(m) if m.to_ascii_lowercase().contains("[1m]") => EXTENDED_CONTEXT_WINDOW,
-        _ => default_window,
+/// Context window size for a model id: `override_window` if given, 1M for ids
+/// tagged `[1m]` or in a 1M family, otherwise [`DEFAULT_CONTEXT_WINDOW`].
+pub fn context_window_for(model: Option<&str>, override_window: Option<u64>) -> u64 {
+    if let Some(w) = override_window {
+        return w;
+    }
+    let Some(model) = model.map(str::to_ascii_lowercase) else {
+        return DEFAULT_CONTEXT_WINDOW;
+    };
+    let family = model.strip_prefix("claude-").unwrap_or(&model);
+    if model.contains("[1m]") || ONE_MILLION_FAMILIES.iter().any(|f| family.starts_with(f)) {
+        EXTENDED_CONTEXT_WINDOW
+    } else {
+        DEFAULT_CONTEXT_WINDOW
     }
 }
 
@@ -146,7 +167,8 @@ mod tests {
         assert_eq!(r.peak_context(), 50_000);
         assert_eq!(r.total_output(), 35);
         assert_eq!(r.model(), Some("b"));
-        assert!((r.peak_percent(200_000) - 25.0).abs() < 1e-9);
+        assert!((r.peak_percent(Some(200_000)) - 25.0).abs() < 1e-9);
+        assert_eq!(r.context_window(None), DEFAULT_CONTEXT_WINDOW, "unknown model");
     }
 
     #[test]
@@ -155,14 +177,32 @@ mod tests {
         assert_eq!(r.last_context(), 0);
         assert_eq!(r.peak_context(), 0);
         assert_eq!(r.model(), None);
-        assert_eq!(r.peak_percent(200_000), 0.0);
+        assert_eq!(r.peak_percent(None), 0.0);
     }
 
     #[test]
     fn picks_context_window_from_model_id() {
-        assert_eq!(context_window_for(Some("claude-opus-5-5"), 200_000), 200_000);
-        assert_eq!(context_window_for(Some("claude-opus-5-5[1m]"), 200_000), 1_000_000);
-        assert_eq!(context_window_for(None, 123), 123);
+        for m in [
+            "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7",
+            "claude-opus-4-6", "claude-sonnet-5-5", "claude-sonnet-5", "claude-sonnet-4-6",
+            "claude-haiku-5-5", "claude-fable-5-2", "claude-mythos-5-1",
+            "claude-sonnet-4-5[1m]", "claude-opus-5-5-fast",
+        ] {
+            assert_eq!(context_window_for(Some(m), None), 1_000_000, "{m}");
+        }
+        for m in [
+            "claude-haiku-4-5", "claude-sonnet-4-5", "claude-opus-4-5", "claude-opus-4-1",
+            "claude-3-7-sonnet", "something-else",
+        ] {
+            assert_eq!(context_window_for(Some(m), None), 200_000, "{m}");
+        }
+        assert_eq!(context_window_for(None, None), DEFAULT_CONTEXT_WINDOW);
+    }
+
+    #[test]
+    fn explicit_window_overrides_model_table() {
+        assert_eq!(context_window_for(Some("claude-opus-5-5"), Some(123)), 123);
+        assert_eq!(context_window_for(None, Some(456)), 456);
     }
 
     #[test]

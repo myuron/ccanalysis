@@ -84,9 +84,9 @@ pub fn session_header(report: &SessionReport) -> String {
     .join("\n")
 }
 
-pub fn summary_table(report: &SessionReport, default_window: u64) -> String {
+pub fn summary_table(report: &SessionReport, override_window: Option<u64>) -> String {
     let mut table = new_table(&[
-        "Agent", "Type", "Description", "Model", "Turns", "Last ctx", "Peak ctx", "Peak %",
+        "Agent", "Type", "Description", "Model", "Turns", "Last ctx", "Peak ctx", "Window", "Peak %",
         "Output", "Compactions",
     ]);
     for agent in report.agents() {
@@ -99,7 +99,8 @@ pub fn summary_table(report: &SessionReport, default_window: u64) -> String {
             agent.transcript.turns.len().to_string(),
             fmt_tokens(agent.last_context()),
             fmt_tokens(agent.peak_context()),
-            format!("{:.1}%", agent.peak_percent(default_window)),
+            fmt_tokens(agent.context_window(override_window)),
+            format!("{:.1}%", agent.peak_percent(override_window)),
             fmt_tokens(agent.total_output()),
             agent.transcript.compactions.to_string(),
         ]);
@@ -271,10 +272,10 @@ mod tests {
 
     #[test]
     fn summary_table_has_one_row_per_agent() {
-        let out = summary_table(&sample(), 200_000);
+        let out = summary_table(&sample(), None);
         for needle in [
-            "Agent", "Peak ctx", "main", "code-review (ac1d8ab4)", "general-purpose",
-            "/code-review", "43,502", "31,752", "21.8%", "15.9%", "350", "217",
+            "Agent", "Peak ctx", "Window", "main", "code-review (ac1d8ab4)", "general-purpose",
+            "/code-review", "43,502", "31,752", "1,000,000", "4.4%", "3.2%", "350", "217",
         ] {
             assert!(out.contains(needle), "missing {needle} in:\n{out}");
         }
@@ -289,10 +290,18 @@ mod tests {
     }
 
     #[test]
-    fn uses_extended_window_for_1m_models() {
+    fn window_override_changes_percentages() {
+        let out = summary_table(&sample(), Some(200_000));
+        for needle in ["200,000", "21.8%", "15.9%"] {
+            assert!(out.contains(needle), "missing {needle} in:\n{out}");
+        }
+    }
+
+    #[test]
+    fn older_models_use_200k_window() {
         let mut r = sample();
-        r.main.transcript.turns[1].model = Some("claude-opus-5-5[1m]".into());
-        let out = summary_table(&r, 200_000);
-        assert!(out.contains("4.4%"), "{out}");
+        r.main.transcript.turns[1].model = Some("claude-haiku-4-5".into());
+        let out = summary_table(&r, None);
+        assert!(out.contains("21.8%"), "{out}");
     }
 }

@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 use clap::Parser;
 
-use crate::analyze::DEFAULT_CONTEXT_WINDOW;
 use crate::locate::SessionFile;
 
 /// Show context window usage of the main agent and subagents in a Claude Code session.
@@ -20,9 +19,10 @@ pub struct Args {
     #[arg(short, long)]
     pub latest: bool,
 
-    /// Context window size used for the percentage (models tagged [1m] use 1,000,000).
-    #[arg(short = 'w', long, default_value_t = DEFAULT_CONTEXT_WINDOW)]
-    pub context_window: u64,
+    /// Override the context window used for the percentage
+    /// (default: inferred from each agent's model).
+    #[arg(short = 'w', long)]
+    pub context_window: Option<u64>,
 
     /// Also print a per-call table for every agent.
     #[arg(short, long)]
@@ -127,7 +127,9 @@ mod tests {
     fn parses_flags() {
         let a = Args::try_parse_from(["ccanalysis", "--latest", "--turns", "-w", "1000000"]).unwrap();
         assert!(a.latest && a.turns);
-        assert_eq!(a.context_window, 1_000_000);
+        assert_eq!(a.context_window, Some(1_000_000));
+        let a = Args::try_parse_from(["ccanalysis"]).unwrap();
+        assert_eq!(a.context_window, None, "window comes from the model by default");
         assert!(Args::try_parse_from(["ccanalysis", "--latest", "--session", "x"]).is_err());
     }
 }
