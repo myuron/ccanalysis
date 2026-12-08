@@ -21,7 +21,7 @@ pub struct Args {
 
     /// Override the context window used for the percentage
     /// (default: inferred per call from its model and evidence in the session).
-    #[arg(short = 'w', long)]
+    #[arg(short = 'w', long, value_parser = clap::value_parser!(u64).range(1..))]
     pub context_window: Option<u64>,
 
     /// Also print a per-call table for every agent.
@@ -131,5 +131,10 @@ mod tests {
         let a = Args::try_parse_from(["ccanalysis"]).unwrap();
         assert_eq!(a.context_window, None, "window comes from the model by default");
         assert!(Args::try_parse_from(["ccanalysis", "--latest", "--session", "x"]).is_err());
+    }
+
+    #[test]
+    fn rejects_zero_context_window() {
+        assert!(Args::try_parse_from(["ccanalysis", "-w", "0"]).is_err());
     }
 }

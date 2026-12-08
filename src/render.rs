@@ -86,8 +86,10 @@ pub fn session_header(report: &SessionReport) -> String {
 }
 
 /// `width`: fit the table to this many columns; `None` never wraps.
+/// One row per (agent, model, window); an agent's later rows leave its name blank.
 pub fn summary_table(
     report: &SessionReport,
+    evidence: &WindowEvidence,
     override_window: Option<u64>,
     width: Option<u16>,
 ) -> String {
@@ -95,23 +97,35 @@ pub fn summary_table(
         "Agent", "Type", "Description", "Model", "Turns", "Last ctx", "Peak ctx", "Window", "Peak %",
         "Output", "Compactions",
     ]);
-    let evidence = report.window_evidence();
     for agent in report.agents() {
         let dash = || "-".to_string();
-        let peak = agent.peak_usage(&evidence, override_window);
-        table.add_row(vec![
+        let groups = agent.model_groups(evidence, override_window);
+        let agent_cells = vec![
             agent_label(agent),
             agent.meta.agent_type.clone().unwrap_or_else(dash),
             agent.meta.description.as_deref().map_or_else(dash, |d| truncate(d, 40)),
-            models_label(agent),
-            agent.transcript.turns.len().to_string(),
-            fmt_tokens(agent.last_context()),
-            fmt_tokens(agent.peak_context()),
-            peak.map_or_else(dash, |p| format!("{} ({})", fmt_tokens(p.window.size), p.window.source)),
-            peak.map_or_else(dash, |p| format!("{:.1}%", p.percent)),
-            fmt_tokens(agent.total_output()),
-            agent.transcript.compactions.to_string(),
-        ]);
+        ];
+        if groups.is_empty() {
+            let mut row = agent_cells;
+            row.extend(["-", "0", "0", "0", "-", "-", "0"].map(String::from));
+            row.push(agent.transcript.compactions.to_string());
+            table.add_row(row);
+            continue;
+        }
+        for (i, g) in groups.iter().enumerate() {
+            let mut row = if i == 0 { agent_cells.clone() } else { vec![String::new(); 3] };
+            row.extend([
+                g.model.clone().unwrap_or_else(dash),
+                g.turns.to_string(),
+                fmt_tokens(g.last_context),
+                fmt_tokens(g.peak_context),
+                format!("{} ({})", fmt_tokens(g.window.size), g.window.source),
+                format!("{:.1}%", g.peak_percent),
+                fmt_tokens(g.output),
+                if i == 0 { agent.transcript.compactions.to_string() } else { String::new() },
+            ]);
+            table.add_row(row);
+        }
     }
     right_align(&mut table, 4);
     table.to_string()
@@ -303,7 +317,7 @@ mod tests {
 
     #[test]
     fn summary_table_has_one_row_per_agent() {
-        let out = summary_table(&sample(), None, None);
+        let out = summary_table(&sample(), &sample().window_evidence(), None, None);
         for needle in [
             "Agent", "Peak ctx", "Window", "main", "code-review (ac1d8ab4)", "general-purpose",
             "/code-review", "43,502", "31,752", "1,000,000 (known)", "4.4%", "3.2%", "350", "217",
@@ -315,7 +329,7 @@ mod tests {
     #[test]
     fn does_not_wrap_without_width() {
         // Regardless of the environment's terminal, no width means one line per row.
-        let out = summary_table(&sample(), None, None);
+        let out = summary_table(&sample(), &sample().window_evidence(), None, None);
         assert!(
             out.lines().any(|l| l.contains("main") && l.contains("claude-opus-5-5") && l.contains("4.4%")),
             "{out}"
@@ -326,7 +340,7 @@ mod tests {
 
     #[test]
     fn fits_tables_to_given_width() {
-        for out in [summary_table(&sample(), None, Some(80)), turns_table(&sample().main, &sample().window_evidence(), None, Some(50))] {
+        for out in [summary_table(&sample(), &sample().window_evidence(), None, Some(80)), turns_table(&sample().main, &sample().window_evidence(), None, Some(50))] {
             let widest = out.lines().map(|l| l.chars().count()).max().unwrap();
             let limit = if out.contains("Peak") { 80 } else { 50 };
             assert!(widest <= limit, "{widest} > {limit}:\n{out}");
@@ -346,7 +360,7 @@ mod tests {
 
     #[test]
     fn window_override_changes_percentages() {
-        let out = summary_table(&sample(), Some(200_000), None);
+        let out = summary_table(&sample(), &sample().window_evidence(), Some(200_000), None);
         for needle in ["200,000 (override)", "21.8%", "15.9%"] {
             assert!(out.contains(needle), "missing {needle} in:\n{out}");
         }
@@ -357,10 +371,17 @@ mod tests {
         // Main switched from opus-5-5 (1M) to sonnet-4-6 (200k by default).
         let mut r = sample();
         r.main.transcript.turns[1].model = Some("claude-sonnet-4-6".into());
-        let out = summary_table(&r, None, None);
-        for needle in ["claude-opus-5-5, claude-sonnet-4-6", "200,000 (default)", "21.8%"] {
-            assert!(out.contains(needle), "missing {needle} in:\n{out}");
+        let out = summary_table(&r, &r.window_evidence(), None, None);
+        // One row per model, each with its own context, window and %.
+        let opus = out.lines().find(|l| l.contains("main") && l.contains("claude-opus-5-5")).expect(&out);
+        for needle in ["43,002", "1,000,000 (known)", "4.3%"] {
+            assert!(opus.contains(needle), "missing {needle} in: {opus}");
         }
+        let sonnet = out.lines().find(|l| l.contains("claude-sonnet-4-6")).expect(&out);
+        for needle in ["43,502", "200,000 (default)", "21.8%"] {
+            assert!(sonnet.contains(needle), "missing {needle} in: {sonnet}");
+        }
+        assert!(!sonnet.contains("main"), "continuation row leaves the agent blank: {sonnet}");
         let h = session_header(&r);
         assert!(h.contains("claude-opus-5-5, claude-sonnet-4-6"), "{h}");
     }
