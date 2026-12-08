@@ -46,7 +46,7 @@ fn main() -> Result<()> {
     let width = terminal_width();
     let evidence = report.window_evidence();
     println!("{}\n", render::session_header(&report));
-    println!("{}", render::summary_table(&report, args.context_window, width));
+    println!("{}", render::summary_table(&report, &evidence, args.context_window, width));
     if args.turns {
         for agent in report.agents() {
             println!("\n[{}]", render::agent_label(agent));
