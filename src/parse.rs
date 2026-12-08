@@ -12,6 +12,8 @@ pub struct Turn {
     pub model: Option<String>,
     /// Model Claude Code asked for (may carry a `[1m]` tag that `model` lacks).
     pub requested_model: Option<String>,
+    /// Id of the `api-request` record that produced this call.
+    pub request_ref: Option<String>,
     pub input: u64,
     pub cache_creation: u64,
     pub cache_read: u64,
@@ -36,8 +38,8 @@ pub struct Transcript {
     pub first_prompt: Option<String>,
     pub turns: Vec<Turn>,
     pub compactions: usize,
-    /// Models requested with a `context-1m-*` beta header.
-    pub one_m_beta_models: BTreeSet<String>,
+    /// Ids of `api-request` records sent with a `context-1m-*` beta header.
+    pub one_m_beta_requests: BTreeSet<String>,
 }
 
 /// Parse JSONL content. Malformed lines and unknown record types are skipped.
@@ -76,13 +78,13 @@ fn str_field(v: &Value, key: &str) -> Option<String> {
 
 fn record_api_request(t: &mut Transcript, v: &Value) {
     let Some(params) = v.get("params") else { return };
-    let Some(model) = str_field(params, "model") else { return };
+    let Some(id) = str_field(v, "id") else { return };
     let has_1m_beta = params
         .get("betas")
         .and_then(Value::as_array)
         .is_some_and(|b| b.iter().filter_map(Value::as_str).any(|b| b.starts_with("context-1m")));
     if has_1m_beta {
-        t.one_m_beta_models.insert(model);
+        t.one_m_beta_requests.insert(id);
     }
 }
 
@@ -103,6 +105,7 @@ fn record_assistant(t: &mut Transcript, v: &Value) {
         timestamp: str_field(v, "timestamp"),
         model: str_field(msg, "model"),
         requested_model: str_field(v, "requestedModel"),
+        request_ref: str_field(v, "requestRef"),
         input: n("input_tokens"),
         cache_creation: n("cache_creation_input_tokens"),
         cache_read: n("cache_read_input_tokens"),
@@ -265,32 +268,35 @@ mod tests {
     fn skips_synthetic_and_api_error_messages() {
         let log = [
             assistant("m1", "2026-01-01T00:00:01Z", 2, 100, 0, 10),
-            r#"{"type":"assistant","message":{"id":"syn","model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0}}}"#.to_string(),
+            r#"{"type":"assistant","isApiErrorMessage":false,"timestamp":"2026-01-01T00:00:09Z","message":{"id":"syn","model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0}}}"#.to_string(),
             r#"{"type":"assistant","isApiErrorMessage":true,"message":{"id":"err","model":"claude-opus-5-5","usage":{"input_tokens":0}}}"#.to_string(),
         ]
         .join("\n");
         let t = parse_transcript(&log);
         let ids: Vec<_> = t.turns.iter().map(|x| x.message_id.as_str()).collect();
         assert_eq!(ids, ["m1"]);
+        assert_eq!(t.last_timestamp.as_deref(), Some("2026-01-01T00:00:09Z"), "time still advances");
     }
 
     #[test]
-    fn records_requested_model() {
-        let log = r#"{"type":"assistant","requestedModel":"claude-sonnet-4-6[1m]","message":{"id":"m","model":"claude-sonnet-4-6","usage":{"input_tokens":1}}}"#;
+    fn records_requested_model_and_request_ref() {
+        let log = r#"{"type":"assistant","requestedModel":"claude-sonnet-4-6[1m]","requestRef":"r1","message":{"id":"m","model":"claude-sonnet-4-6","usage":{"input_tokens":1}}}"#;
         let t = parse_transcript(log);
         assert_eq!(t.turns[0].requested_model.as_deref(), Some("claude-sonnet-4-6[1m]"));
+        assert_eq!(t.turns[0].request_ref.as_deref(), Some("r1"));
     }
 
     #[test]
-    fn collects_models_requested_with_1m_beta() {
+    fn collects_request_ids_sent_with_1m_beta() {
         let log = [
-            r#"{"type":"api-request","params":{"model":"claude-sonnet-4-6","betas":["context-management-2025-06-27","context-1m-2025-08-07"]}}"#,
-            r#"{"type":"api-request","params":{"model":"claude-haiku-5-5","betas":["context-management-2025-06-27"]}}"#,
-            r#"{"type":"api-request","params":{"model":"claude-opus-5-5"}}"#,
+            r#"{"type":"api-request","id":"r1","params":{"model":"claude-sonnet-4-6","betas":["context-management-2025-06-27","context-1m-2025-08-07"]}}"#,
+            r#"{"type":"api-request","id":"r2","params":{"model":"claude-haiku-5-5","betas":["context-management-2025-06-27"]}}"#,
+            r#"{"type":"api-request","id":"r3","params":{"model":"claude-opus-5-5"}}"#,
+            r#"{"type":"api-request","params":{"betas":["context-1m-2025-08-07"]}}"#,
         ]
         .join("\n");
         let t = parse_transcript(&log);
-        assert_eq!(t.one_m_beta_models.iter().collect::<Vec<_>>(), ["claude-sonnet-4-6"]);
+        assert_eq!(t.one_m_beta_requests.iter().collect::<Vec<_>>(), ["r1"]);
     }
 
     #[test]

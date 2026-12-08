@@ -21,9 +21,9 @@ const KNOWN_1M_MODELS: &[&str] = &["claude-opus-5-5"];
 pub enum WindowSource {
     /// `--context-window` was given.
     Override,
-    /// A `[1m]` model id or a `context-1m` beta header.
+    /// This call used a `[1m]` model id or a `context-1m` beta header.
     Tagged,
-    /// The model used more than 200k tokens somewhere in this session.
+    /// An untagged call of this model used more than 200k tokens in this session.
     Observed,
     /// The model is in [`KNOWN_1M_MODELS`].
     Known,
@@ -49,54 +49,80 @@ pub struct Window {
     pub source: WindowSource,
 }
 
-/// Per-model evidence of a 1M window, collected across every agent of a session.
+/// Evidence of 1M windows collected across every agent of a session.
+///
+/// A `[1m]` tag or a `context-1m` beta applies to its own call only. Usage
+/// above 200k by an untagged call proves the plain model runs at 1M, and that
+/// applies to every untagged call of the model in the session.
 #[derive(Debug, Clone, Default)]
 pub struct WindowEvidence {
-    tagged: BTreeSet<String>,
+    /// `api-request` ids sent with a `context-1m` beta header.
+    one_m_beta_requests: BTreeSet<String>,
+    /// Model keys whose untagged calls exceeded 200k.
     observed: BTreeSet<String>,
 }
 
-/// Model id without the `[1m]` tag, lowercased, so tagged and plain ids match.
+/// Model id without the `[1m]` tag or a trailing `-YYYYMMDD` date, lowercased,
+/// so tagged, dated and plain ids match.
 pub fn model_key(model: &str) -> String {
     let lower = model.to_ascii_lowercase();
-    lower.strip_suffix("[1m]").unwrap_or(&lower).to_owned()
+    let base = lower.strip_suffix("[1m]").unwrap_or(&lower);
+    match base.rsplit_once('-') {
+        Some((stem, date)) if date.len() == 8 && date.bytes().all(|c| c.is_ascii_digit()) => {
+            stem.to_owned()
+        }
+        _ => base.to_owned(),
+    }
 }
 
-fn is_tagged(model: &str) -> bool {
+fn has_tag(model: &str) -> bool {
     model.to_ascii_lowercase().ends_with("[1m]")
 }
 
 impl WindowEvidence {
     pub fn from_transcripts<'a>(transcripts: impl IntoIterator<Item = &'a Transcript>) -> Self {
+        let transcripts: Vec<&Transcript> = transcripts.into_iter().collect();
         let mut ev = WindowEvidence::default();
-        for t in transcripts {
-            ev.tagged.extend(t.one_m_beta_models.iter().map(|m| model_key(m)));
+        for t in &transcripts {
+            ev.one_m_beta_requests.extend(t.one_m_beta_requests.iter().cloned());
+        }
+        for t in &transcripts {
             for turn in &t.turns {
                 let Some(model) = turn.model.as_deref() else { continue };
-                let key = model_key(model);
-                let requested_tagged = turn.requested_model.as_deref().is_some_and(is_tagged);
-                if is_tagged(model) || requested_tagged {
-                    ev.tagged.insert(key.clone());
-                }
-                if turn.context() > DEFAULT_CONTEXT_WINDOW {
-                    ev.observed.insert(key);
+                if turn.context() > DEFAULT_CONTEXT_WINDOW && !ev.is_tagged(turn) {
+                    ev.observed.insert(model_key(model));
                 }
             }
         }
         ev
     }
 
-    /// Window for a call made with `model`.
-    pub fn resolve(&self, model: Option<&str>, override_window: Option<u64>) -> Window {
+    /// Whether this call itself asked for the 1M window. A tag on the requested
+    /// model counts only when that model actually served the call (not a fallback).
+    fn is_tagged(&self, turn: &Turn) -> bool {
+        let Some(model) = turn.model.as_deref() else { return false };
+        let requested_tagged = turn
+            .requested_model
+            .as_deref()
+            .is_some_and(|r| has_tag(r) && model_key(r) == model_key(model));
+        let beta = turn
+            .request_ref
+            .as_ref()
+            .is_some_and(|r| self.one_m_beta_requests.contains(r));
+        has_tag(model) || requested_tagged || beta
+    }
+
+    /// Window for one call.
+    pub fn for_turn(&self, turn: &Turn, override_window: Option<u64>) -> Window {
         if let Some(size) = override_window {
             return Window { size, source: WindowSource::Override };
         }
         let one_m = |source| Window { size: EXTENDED_CONTEXT_WINDOW, source };
-        let Some(model) = model else {
+        let Some(model) = turn.model.as_deref() else {
             return Window { size: DEFAULT_CONTEXT_WINDOW, source: WindowSource::Default };
         };
         let key = model_key(model);
-        if is_tagged(model) || self.tagged.contains(&key) {
+        if self.is_tagged(turn) {
             one_m(WindowSource::Tagged)
         } else if self.observed.contains(&key) {
             one_m(WindowSource::Observed)
@@ -105,11 +131,6 @@ impl WindowEvidence {
         } else {
             Window { size: DEFAULT_CONTEXT_WINDOW, source: WindowSource::Default }
         }
-    }
-
-    /// Window for one call.
-    pub fn for_turn(&self, turn: &Turn, override_window: Option<u64>) -> Window {
-        self.resolve(turn.model.as_deref(), override_window)
     }
 }
 
@@ -135,83 +156,117 @@ mod tests {
         Window { size, source }
     }
 
+    fn window_of(ev: &WindowEvidence, t: &Turn) -> Window {
+        ev.for_turn(t, None)
+    }
+
     #[test]
-    fn model_key_strips_tag_and_case() {
+    fn model_key_strips_tag_case_and_date() {
         assert_eq!(model_key("claude-sonnet-4-6[1m]"), "claude-sonnet-4-6");
         assert_eq!(model_key("Claude-Opus-5-5[1M]"), "claude-opus-5-5");
+        assert_eq!(model_key("claude-opus-5-5-20261201"), "claude-opus-5-5");
         assert_eq!(model_key("claude-haiku-5-5"), "claude-haiku-5-5");
+        assert_eq!(model_key("claude-3-5-sonnet-latest"), "claude-3-5-sonnet-latest");
     }
 
     #[test]
     fn defaults_to_200k_without_evidence() {
-        let ev = WindowEvidence::from_transcripts([&transcript(vec![turn("claude-sonnet-4-6", None, 150_000)])]);
-        assert_eq!(ev.resolve(Some("claude-sonnet-4-6"), None), w(200_000, WindowSource::Default));
-        assert_eq!(ev.resolve(Some("claude-haiku-5-5"), None), w(200_000, WindowSource::Default));
-        assert_eq!(ev.resolve(None, None), w(200_000, WindowSource::Default));
+        let t = transcript(vec![turn("claude-sonnet-4-6", None, 150_000)]);
+        let ev = WindowEvidence::from_transcripts([&t]);
+        assert_eq!(window_of(&ev, &t.turns[0]), w(200_000, WindowSource::Default));
+        let no_model = Turn::default();
+        assert_eq!(window_of(&ev, &no_model), w(200_000, WindowSource::Default));
     }
 
     #[test]
-    fn known_models_use_1m() {
+    fn known_models_use_1m_even_with_date_suffix() {
         let ev = WindowEvidence::default();
-        assert_eq!(ev.resolve(Some("claude-opus-5-5"), None), w(1_000_000, WindowSource::Known));
+        let plain = turn("claude-opus-5-5", None, 1);
+        let dated = turn("claude-opus-5-5-20261201", None, 1);
+        assert_eq!(window_of(&ev, &plain), w(1_000_000, WindowSource::Known));
+        assert_eq!(window_of(&ev, &dated), w(1_000_000, WindowSource::Known));
     }
 
     #[test]
     fn observing_more_than_200k_proves_1m_for_that_model_only() {
-        // Main agent ran sonnet-5-5 past 200k; a subagent used haiku-5-5.
         let main = transcript(vec![turn("claude-sonnet-5-5", None, 250_000)]);
         let sub = transcript(vec![turn("claude-haiku-5-5", None, 30_000)]);
         let ev = WindowEvidence::from_transcripts([&main, &sub]);
-        assert_eq!(ev.resolve(Some("claude-sonnet-5-5"), None), w(1_000_000, WindowSource::Observed));
-        assert_eq!(ev.resolve(Some("claude-haiku-5-5"), None), w(200_000, WindowSource::Default));
+        assert_eq!(window_of(&ev, &main.turns[0]), w(1_000_000, WindowSource::Observed));
+        assert_eq!(window_of(&ev, &sub.turns[0]), w(200_000, WindowSource::Default));
     }
 
     #[test]
-    fn evidence_is_shared_across_agents() {
-        // A subagent pushed sonnet-5-5 past 200k; the main agent's sonnet-5-5 calls
-        // stayed small but ran on the same window.
+    fn observation_is_shared_across_agents() {
         let main = transcript(vec![turn("claude-sonnet-5-5", None, 40_000)]);
         let sub = transcript(vec![turn("claude-sonnet-5-5", None, 210_000)]);
         let ev = WindowEvidence::from_transcripts([&main, &sub]);
-        let main_turn = &main.turns[0];
-        assert_eq!(ev.for_turn(main_turn, None).size, 1_000_000);
+        assert_eq!(window_of(&ev, &main.turns[0]), w(1_000_000, WindowSource::Observed));
     }
 
     #[test]
     fn exactly_200k_is_not_evidence() {
-        let ev = WindowEvidence::from_transcripts([&transcript(vec![turn("claude-sonnet-4-6", None, 200_000)])]);
-        assert_eq!(ev.resolve(Some("claude-sonnet-4-6"), None).source, WindowSource::Default);
+        let t = transcript(vec![turn("claude-sonnet-4-6", None, 200_000)]);
+        let ev = WindowEvidence::from_transcripts([&t]);
+        assert_eq!(window_of(&ev, &t.turns[0]).source, WindowSource::Default);
     }
 
     #[test]
-    fn requested_model_tag_marks_the_actual_model() {
-        let t = transcript(vec![turn("claude-sonnet-4-6", Some("claude-sonnet-4-6[1m]"), 10)]);
+    fn tag_applies_to_its_own_call_only() {
+        // /model sonnet (200k), then /model sonnet[1m] in the same session.
+        let t = transcript(vec![
+            turn("claude-sonnet-4-6", None, 150_000),
+            turn("claude-sonnet-4-6", Some("claude-sonnet-4-6[1m]"), 400_000),
+        ]);
         let ev = WindowEvidence::from_transcripts([&t]);
-        assert_eq!(ev.resolve(Some("claude-sonnet-4-6"), None), w(1_000_000, WindowSource::Tagged));
+        assert_eq!(window_of(&ev, &t.turns[0]), w(200_000, WindowSource::Default));
+        assert_eq!(window_of(&ev, &t.turns[1]), w(1_000_000, WindowSource::Tagged));
     }
 
     #[test]
-    fn tagged_model_id_and_1m_beta_are_evidence() {
-        let mut t = transcript(vec![turn("claude-sonnet-4-5[1m]", None, 10)]);
-        t.one_m_beta_models.insert("claude-opus-4-5".into());
+    fn tagged_calls_over_200k_are_not_evidence_for_untagged_calls() {
+        // The 400k call above must not turn the plain sonnet call into "observed".
+        let t = transcript(vec![
+            turn("claude-sonnet-4-6", Some("claude-sonnet-4-6[1m]"), 400_000),
+            turn("claude-sonnet-4-6", None, 100_000),
+        ]);
         let ev = WindowEvidence::from_transcripts([&t]);
-        assert_eq!(ev.resolve(Some("claude-sonnet-4-5"), None).source, WindowSource::Tagged);
-        assert_eq!(ev.resolve(Some("claude-sonnet-4-5[1m]"), None).source, WindowSource::Tagged);
-        assert_eq!(ev.resolve(Some("claude-opus-4-5"), None).source, WindowSource::Tagged);
+        assert_eq!(window_of(&ev, &t.turns[1]).source, WindowSource::Default);
     }
 
     #[test]
-    fn tag_beats_observation_and_known() {
-        let t = transcript(vec![turn("claude-opus-5-5", Some("claude-opus-5-5[1m]"), 300_000)]);
+    fn tagged_model_id_counts_for_its_call() {
+        let t = transcript(vec![turn("claude-sonnet-4-5[1m]", None, 10)]);
         let ev = WindowEvidence::from_transcripts([&t]);
-        assert_eq!(ev.resolve(Some("claude-opus-5-5"), None).source, WindowSource::Tagged);
+        assert_eq!(window_of(&ev, &t.turns[0]).source, WindowSource::Tagged);
+    }
+
+    #[test]
+    fn fallback_to_another_model_ignores_the_requested_tag() {
+        // opus-4-5[1m] was requested but sonnet-4-6 answered.
+        let t = transcript(vec![turn("claude-sonnet-4-6", Some("claude-opus-4-5[1m]"), 10)]);
+        let ev = WindowEvidence::from_transcripts([&t]);
+        assert_eq!(window_of(&ev, &t.turns[0]).source, WindowSource::Default);
+    }
+
+    #[test]
+    fn one_m_beta_marks_the_matching_call() {
+        let mut first = turn("claude-sonnet-4-5", None, 10);
+        first.request_ref = Some("r1".into());
+        let mut second = turn("claude-sonnet-4-5", None, 10);
+        second.request_ref = Some("r2".into());
+        let mut t = transcript(vec![first, second]);
+        t.one_m_beta_requests.insert("r1".into());
+        let ev = WindowEvidence::from_transcripts([&t]);
+        assert_eq!(window_of(&ev, &t.turns[0]).source, WindowSource::Tagged);
+        assert_eq!(window_of(&ev, &t.turns[1]).source, WindowSource::Default);
     }
 
     #[test]
     fn override_wins() {
-        let t = transcript(vec![turn("claude-opus-5-5", None, 300_000)]);
+        let t = transcript(vec![turn("claude-opus-5-5", Some("claude-opus-5-5[1m]"), 300_000)]);
         let ev = WindowEvidence::from_transcripts([&t]);
-        assert_eq!(ev.resolve(Some("claude-opus-5-5"), Some(123)), w(123, WindowSource::Override));
+        assert_eq!(ev.for_turn(&t.turns[0], Some(123)), w(123, WindowSource::Override));
     }
 
     #[test]
