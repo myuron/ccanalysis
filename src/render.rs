@@ -190,6 +190,7 @@ mod tests {
             cache_creation,
             cache_read,
             output,
+            ..Default::default()
         }
     }
 
