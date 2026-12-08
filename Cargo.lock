@@ -103,6 +103,7 @@ dependencies = [
  "chrono",
  "clap",
  "comfy-table",
+ "console",
  "dialoguer",
  "dirs",
  "serde_json",

@@ -84,8 +84,13 @@ pub fn session_header(report: &SessionReport) -> String {
     .join("\n")
 }
 
-pub fn summary_table(report: &SessionReport, override_window: Option<u64>) -> String {
-    let mut table = new_table(&[
+/// `width`: fit the table to this many columns; `None` never wraps.
+pub fn summary_table(
+    report: &SessionReport,
+    override_window: Option<u64>,
+    width: Option<u16>,
+) -> String {
+    let mut table = new_table(width, &[
         "Agent", "Type", "Description", "Model", "Turns", "Last ctx", "Peak ctx", "Window", "Peak %",
         "Output", "Compactions",
     ]);
@@ -109,8 +114,8 @@ pub fn summary_table(report: &SessionReport, override_window: Option<u64>) -> St
     table.to_string()
 }
 
-pub fn turns_table(agent: &AgentReport) -> String {
-    let mut table = new_table(&[
+pub fn turns_table(agent: &AgentReport, width: Option<u16>) -> String {
+    let mut table = new_table(width, &[
         "#", "Time", "input", "cache_create", "cache_read", "ctx", "Δctx", "output",
     ]);
     let mut prev = 0i64;
@@ -144,12 +149,19 @@ pub fn agent_label(agent: &AgentReport) -> String {
     }
 }
 
-fn new_table(header: &[&str]) -> Table {
+fn new_table(width: Option<u16>, header: &[&str]) -> Table {
     let mut table = Table::new();
-    table
-        .load_preset(UTF8_FULL_CONDENSED)
-        .set_content_arrangement(ContentArrangement::Dynamic)
-        .set_header(header.to_vec());
+    table.load_preset(UTF8_FULL_CONDENSED).set_header(header.to_vec());
+    // Never let comfy-table probe the terminal itself: in non-interactive
+    // environments it can report a tiny width and wrap every cell.
+    match width {
+        Some(w) => {
+            table.set_content_arrangement(ContentArrangement::Dynamic).set_width(w);
+        }
+        None => {
+            table.set_content_arrangement(ContentArrangement::Disabled);
+        }
+    }
     table
 }
 
@@ -272,7 +284,7 @@ mod tests {
 
     #[test]
     fn summary_table_has_one_row_per_agent() {
-        let out = summary_table(&sample(), None);
+        let out = summary_table(&sample(), None, None);
         for needle in [
             "Agent", "Peak ctx", "Window", "main", "code-review (ac1d8ab4)", "general-purpose",
             "/code-review", "43,502", "31,752", "1,000,000", "4.4%", "3.2%", "350", "217",
@@ -282,8 +294,29 @@ mod tests {
     }
 
     #[test]
+    fn does_not_wrap_without_width() {
+        // Regardless of the environment's terminal, no width means one line per row.
+        let out = summary_table(&sample(), None, None);
+        assert!(
+            out.lines().any(|l| l.contains("main") && l.contains("claude-opus-5-5") && l.contains("4.4%")),
+            "{out}"
+        );
+        let out = turns_table(&sample().main, None);
+        assert!(out.lines().any(|l| l.contains("cache_create") && l.contains("output")), "{out}");
+    }
+
+    #[test]
+    fn fits_tables_to_given_width() {
+        for out in [summary_table(&sample(), None, Some(80)), turns_table(&sample().main, Some(50))] {
+            let widest = out.lines().map(|l| l.chars().count()).max().unwrap();
+            let limit = if out.contains("Peak") { 80 } else { 50 };
+            assert!(widest <= limit, "{widest} > {limit}:\n{out}");
+        }
+    }
+
+    #[test]
     fn turns_table_shows_each_call_and_delta() {
-        let out = turns_table(&sample().main);
+        let out = turns_table(&sample().main, None);
         for needle in ["cache_read", "43,002", "43,502", "+43,002", "+500", "250"] {
             assert!(out.contains(needle), "missing {needle} in:\n{out}");
         }
@@ -291,7 +324,7 @@ mod tests {
 
     #[test]
     fn window_override_changes_percentages() {
-        let out = summary_table(&sample(), Some(200_000));
+        let out = summary_table(&sample(), Some(200_000), None);
         for needle in ["200,000", "21.8%", "15.9%"] {
             assert!(out.contains(needle), "missing {needle} in:\n{out}");
         }
@@ -301,7 +334,7 @@ mod tests {
     fn older_models_use_200k_window() {
         let mut r = sample();
         r.main.transcript.turns[1].model = Some("claude-haiku-4-5".into());
-        let out = summary_table(&r, None);
+        let out = summary_table(&r, None, None);
         assert!(out.contains("21.8%"), "{out}");
     }
 }

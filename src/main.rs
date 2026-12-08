@@ -42,12 +42,13 @@ fn main() -> Result<()> {
     };
 
     let report = analyze::load_session(&sessions[index])?;
+    let width = terminal_width();
     println!("{}\n", render::session_header(&report));
-    println!("{}", render::summary_table(&report, args.context_window));
+    println!("{}", render::summary_table(&report, args.context_window, width));
     if args.turns {
         for agent in report.agents() {
             println!("\n[{}]", render::agent_label(agent));
-            println!("{}", render::turns_table(agent));
+            println!("{}", render::turns_table(agent, width));
         }
     }
     Ok(())
@@ -79,6 +80,11 @@ fn prompt(sessions: &[SessionFile]) -> Result<Option<usize>> {
         .max_length(15)
         .interact_opt()?;
     Ok(choice)
+}
+
+/// Width to fit tables to, only when stdout is an interactive terminal.
+fn terminal_width() -> Option<u16> {
+    console::Term::stdout().size_checked().map(|(_, cols)| cols).filter(|&c| c > 0)
 }
 
 fn local_time(t: SystemTime) -> String {
