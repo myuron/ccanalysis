@@ -52,10 +52,10 @@ pub fn parse_transcript(content: &str) -> Transcript {
                     t.first_prompt = prompt_text(&v);
                 }
             }
-            Some("system") => {
-                if v.get("subtype").and_then(Value::as_str) == Some("compact_boundary") {
-                    t.compactions += 1;
-                }
+            Some("system")
+                if v.get("subtype").and_then(Value::as_str) == Some("compact_boundary") =>
+            {
+                t.compactions += 1;
             }
             _ => {}
         }
