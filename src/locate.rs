@@ -44,6 +44,23 @@ pub fn encode_project_dir(cwd: &Path) -> String {
         .collect()
 }
 
+/// Drop the Windows verbatim prefix that `std::fs::canonicalize` adds
+/// (`\\?\C:\x` → `C:\x`, `\\?\UNC\srv\share` → `\\srv\share`), so the path
+/// matches the working directory Claude Code saw. Other paths are returned as is.
+pub fn strip_verbatim(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
 /// `~/.claude/projects/<encoded cwd>`
 pub fn project_dir(claude_home: &Path, cwd: &Path) -> PathBuf {
     claude_home.join("projects").join(encode_project_dir(cwd))
@@ -77,6 +94,31 @@ mod tests {
     fn encodes_slashes_and_dots_as_dashes() {
         let enc = encode_project_dir(Path::new("/home/me/ghq/github.com/me/my_repo"));
         assert_eq!(enc, "-home-me-ghq-github-com-me-my-repo");
+    }
+
+    #[test]
+    fn encodes_windows_paths_like_claude_code() {
+        let enc = encode_project_dir(Path::new(r"C:\Users\me\my_repo"));
+        assert_eq!(enc, "C--Users-me-my-repo");
+    }
+
+    #[test]
+    fn strips_verbatim_drive_prefix() {
+        let p = strip_verbatim(PathBuf::from(r"\\?\C:\Users\me\repo"));
+        assert_eq!(p.to_string_lossy(), r"C:\Users\me\repo");
+    }
+
+    #[test]
+    fn strips_verbatim_unc_prefix() {
+        let p = strip_verbatim(PathBuf::from(r"\\?\UNC\server\share\repo"));
+        assert_eq!(p.to_string_lossy(), r"\\server\share\repo");
+    }
+
+    #[test]
+    fn leaves_ordinary_paths_alone() {
+        for s in ["/home/me/repo", r"C:\Users\me\repo", r"\\server\share\repo"] {
+            assert_eq!(strip_verbatim(PathBuf::from(s)), PathBuf::from(s));
+        }
     }
 
     #[test]

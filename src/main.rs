@@ -22,7 +22,7 @@ fn main() -> Result<()> {
         Some(dir) => dir.clone(),
         None => std::env::current_dir().context("reading the current directory")?,
     };
-    let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+    let cwd = std::fs::canonicalize(&cwd).map(locate::strip_verbatim).unwrap_or(cwd);
     let project_dir = locate::project_dir(&cli::claude_home()?, &cwd);
     if !project_dir.is_dir() {
         bail!(
